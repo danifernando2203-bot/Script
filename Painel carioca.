@@ -1,0 +1,641 @@
+--[[ PAINEL CARIOCA • Delta iOS • Roblox
+     Reduz o custo de renderização do mapa ao mínimo.
+     Arraste pelo cabeçalho. Reversível: "Restaurar" ou getgenv()._RO.destroy()
+]]
+
+if getgenv()._RO and getgenv()._RO.destroy then pcall(getgenv()._RO.destroy) end
+
+local Players    = game:GetService("Players")
+local Lighting   = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui    = game:GetService("CoreGui")
+local LP         = Players.LocalPlayer
+if not LP then return end
+local Terrain    = workspace:FindFirstChildOfClass("Terrain")
+local fpsLbl
+
+local Orig = {}
+pcall(function() Orig.quality = settings().Rendering.QualityLevel end)
+pcall(function() Orig.mesh = settings().Rendering.MeshPartDetail end)
+pcall(function() Orig.cap = getfpscap() end)
+if workspace.CurrentCamera then Orig.fov = workspace.CurrentCamera.FieldOfView end
+
+local GLASS = {}
+pcall(function() GLASS[Enum.Material.Glass] = true end)
+pcall(function() GLASS[Enum.Material.Glass2] = true end)
+
+local Config = {
+    cull = true, radius = 450,
+    shadows = true, reflect = true, material = false,
+    neon = true, glass = true, clear = true,
+    mesh = true, csg = true, giant = true, giantCull = true,
+    effects = true, particles = true, lights = true,
+    gui3d = true, highlight = true,
+    post = true, textures = false, water = true, fov = true, decor = true,
+    fps = 60,
+}
+
+local Stats = {}
+local function resetStats()
+    Stats = { shadows=0, reflect=0, neon=0, glass=0, clear=0, mesh=0, csg=0,
+              giant=0, particles=0, lights=0, decals=0, sa=0, gui3d=0, hl=0, total=0 }
+end
+resetStats()
+
+local Store  = { props = {}, sa = {}, ltm = {} }
+local Hidden, Giant, Actor, Conn, Queue = {}, {}, {}, {}, {}
+local Cull   = { list = {}, ptr = 1, hidden = 0, burst = 0, last = nil }
+local Alive, Scanning, Dirty = true, false, false
+
+local EFFECT = {
+    Beam="Enabled", Trail="Enabled", Smoke="Enabled", Fire="Enabled",
+    Sparkles="Enabled", Explosion="Visible", ParticleEmitter="Enabled",
+}
+
+local WATCH = {
+    ParticleEmitter=true, Beam=true, Trail=true, Smoke=true, Fire=true, Sparkles=true,
+    PointLight=true, SpotLight=true, SurfaceLight=true, Explosion=true,
+    Decal=true, Texture=true, SurfaceAppearance=true, Highlight=true,
+    SurfaceGui=true, BillboardGui=true,
+    Part=true, MeshPart=true, UnionOperation=true, WedgePart=true, CornerWedgePart=true,
+    TrussPart=true, Seat=true, VehicleSeat=true, SpawnLocation=true,
+}
+
+local function set(inst, prop, value)
+    local ok, old = pcall(function() return inst[prop] end)
+    if not ok then return end
+    if not pcall(function() inst[prop] = value end) then return end
+    Store.props[#Store.props+1] = { inst, prop, old }
+end
+
+local function restore()
+    for i = #Store.props, 1, -1 do
+        local e = Store.props[i]
+        pcall(function() e[1][e[2]] = e[3] end)
+    end
+    table.clear(Store.props)
+    for i = #Store.sa, 1, -1 do
+        local e = Store.sa[i]
+        pcall(function() if e[2] and e[2].Parent then e[1].Parent = e[2] end end)
+    end
+    table.clear(Store.sa)
+
+    for part in pairs(Hidden) do
+        if part.Parent then
+            pcall(function() part.LocalTransparencyModifier = Store.ltm[part] or 0 end)
+        end
+        Store.ltm[part] = nil
+    end
+    table.clear(Hidden)
+    Cull.hidden = 0
+
+    if Orig.quality then pcall(function() settings().Rendering.QualityLevel = Orig.quality end) end
+    if Orig.mesh    then pcall(function() settings().Rendering.MeshPartDetail = Orig.mesh end) end
+    if Orig.cap     then pcall(function() setfpscap(Orig.cap) end) end
+    local cam = workspace.CurrentCamera
+    if cam and Orig.fov then pcall(function() cam.FieldOfView = Orig.fov end) end
+end
+
+local function lighten(d)
+    local char = LP.Character
+    if char and d:IsDescendantOf(char) then return false end
+
+    if d:IsA("BasePart") then
+        local s = d.Size
+        local big = s.X > 200 or s.Y > 200 or s.Z > 200
+        if big and not Config.giant then return false end
+
+        if Config.shadows then set(d, "CastShadow", false); Stats.shadows += 1 end
+        if Config.reflect then set(d, "Reflectance", 0); Stats.reflect += 1 end
+        if Config.material then set(d, "Material", Enum.Material.SmoothPlastic) end
+
+        if Config.neon then
+            local m = d.Material
+            if m == Enum.Material.Neon or m == Enum.Material.ForceField then
+                set(d, "Material", Enum.Material.SmoothPlastic); Stats.neon += 1
+            end
+        end
+        if Config.glass and GLASS[d.Material] then
+            set(d, "Material", Enum.Material.SmoothPlastic); Stats.glass += 1
+        end
+        if Config.clear then
+            local t = d.Transparency
+            if t > 0 and t < 1 then set(d, "Transparency", 0); Stats.clear += 1 end
+        end
+        if Config.mesh and d:IsA("MeshPart") then
+            pcall(function() set(d, "RenderFidelity", Enum.RenderFidelity.Performance) end)
+            Stats.mesh += 1
+        end
+        if Config.csg and d:IsA("UnionOperation") then
+            Stats.csg += 1
+        end
+        if big then Stats.giant += 1 end
+        Stats.total += 1
+    else
+        local p = Config.effects and EFFECT[d.ClassName]
+        if p then set(d, p, false) end
+
+        if Config.particles and d:IsA("ParticleEmitter") then
+            set(d, "Rate", 0)
+            pcall(function() set(d, "TimeScale", 0) end)
+            Stats.particles += 1
+        end
+        if Config.lights and (d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight")) then
+            set(d, "Brightness", 0)
+            Stats.lights += 1
+        end
+        if Config.highlight and d:IsA("Highlight") then
+            set(d, "Enabled", false); Stats.hl += 1
+        end
+        if Config.gui3d and (d:IsA("SurfaceGui") or d:IsA("BillboardGui")) then
+            set(d, "Enabled", false); Stats.gui3d += 1
+        end
+        if Config.textures then
+            if d:IsA("Decal") or d:IsA("Texture") then
+                set(d, "Transparency", 1); Stats.decals += 1
+            elseif d.ClassName == "SurfaceAppearance" then
+                Store.sa[#Store.sa+1] = { d, d.Parent }
+                d.Parent = nil
+                Stats.sa += 1
+            end
+        end
+    end
+    return true
+end
+
+local function rebuild()
+    table.clear(Cull.list)
+    table.clear(Actor)
+    table.clear(Giant)
+    Cull.ptr = 1
+    local char = LP.Character
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BasePart") and not (char and d:IsDescendantOf(char)) then
+            local s = d.Size
+            local big = s.X > 200 or s.Y > 200 or s.Z > 200
+            if (not big or Config.giantCull) and (not big or Config.giant) then
+                Cull.list[#Cull.list+1] = d
+                if big then Giant[d] = true end
+                local model = d:FindFirstAncestorWhichIsA("Model")
+                if model and model:FindFirstChildOfClass("Humanoid") then Actor[d] = true end
+            end
+        end
+    end
+end
+
+local function scanAsync()
+    if Scanning then return end
+    Scanning = true
+    local list = workspace:GetDescendants()
+    local total = #list
+    if total == 0 then Scanning = false; return end
+    local chunk = 400
+    for i = 1, total, chunk do
+        if not Alive then Scanning = false; return end
+        local last = math.min(i + chunk - 1, total)
+        for j = i, last do
+            local d = list[j]
+            if d and d.Parent then lighten(d) end
+        end
+        if fpsLbl then fpsLbl.Text = string.format("Escaneando: %d%%", math.floor(last / total * 100)) end
+        task.wait()
+    end
+    Scanning = false
+    if Dirty then Dirty = false; task.spawn(applyAll) end
+end
+
+local function applyAll()
+    if not Alive then return end
+    if Scanning then Dirty = true; return end
+    restore()
+    resetStats()
+
+    if Config.post then
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+        pcall(function() settings().Rendering.MeshPartDetail = Enum.RenderDetailLevel.Low end)
+        set(Lighting, "GlobalShadows", false)
+        set(Lighting, "EnvironmentDiffuseScale", 0)
+        set(Lighting, "EnvironmentSpecularScale", 0)
+        set(Lighting, "ShadowSoftness", 0)
+        for _, d in ipairs(Lighting:GetDescendants()) do
+            if d:IsA("PostEffect") then
+                if not d:IsA("ColorCorrectionEffect") then set(d, "Enabled", false) end
+            elseif d:IsA("Atmosphere") then
+                set(d, "Density", 0); set(d, "Haze", 0)
+            end
+        end
+    end
+    if Config.fov then
+        local cam = workspace.CurrentCamera
+        if cam then pcall(function() cam.FieldOfView = 65 end) end
+    end
+    if Config.water and Terrain then
+        set(Terrain, "WaterWaveSize", 0)
+        set(Terrain, "WaterWaveHeight", 0)
+        set(Terrain, "WaterReflectance", 0)
+    end
+    if Config.decor and Terrain then
+        pcall(function() set(Terrain, "Decoration", false) end)
+    end
+
+    rebuild()
+    task.spawn(scanAsync)
+    pcall(function() setfpscap(Config.fps) end)
+end
+
+local function step()
+    if not Config.cull or not Alive then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local origin = cam.CFrame.Position
+    if Cull.last and (origin - Cull.last).Magnitude > 150 then Cull.burst = 12 end
+    Cull.last = origin
+    local n = #Cull.list
+    if n == 0 then return end
+    local budget = Cull.burst > 0 and 4000 or 700
+    if Cull.burst > 0 then Cull.burst -= 1 end
+    local r, wrapped = Config.radius, 0
+    for _ = 1, math.min(budget, n) do
+        local i = Cull.ptr
+        Cull.ptr = i % n + 1
+        if Cull.ptr == 1 then wrapped += 1 end
+        local part = Cull.list[i]
+        if part and part.Parent then
+            local d = part.Position - origin
+            local d2 = d.X*d.X + d.Y*d.Y + d.Z*d.Z
+            local lim = r
+            if Giant[part] then lim = r * 3
+            elseif Actor[part] then lim = r * 1.6 end
+            local lim2 = lim * lim
+            if Hidden[part] then
+                if d2 <= lim2 then
+                    part.LocalTransparencyModifier = Store.ltm[part] or 0
+                    Store.ltm[part] = nil
+                    Hidden[part] = nil
+                    Cull.hidden -= 1
+                end
+            elseif d2 > lim2 then
+                Store.ltm[part] = part.LocalTransparencyModifier
+                part.LocalTransparencyModifier = 1
+                Hidden[part] = true
+                Cull.hidden += 1
+            end
+        end
+    end
+    if wrapped > 0 then Cull.burst = 0 end
+end
+
+Conn[#Conn+1] = workspace.DescendantAdded:Connect(function(d)
+    if WATCH[d.ClassName] and #Queue < 4000 then Queue[#Queue+1] = d end
+end)
+
+Conn[#Conn+1] = RunService.Heartbeat:Connect(function()
+    if not Alive then return end
+    local n = 0
+    while #Queue > 0 and n < 250 do
+        local d = Queue[1]
+        Queue[1] = Queue[#Queue]
+        Queue[#Queue] = nil
+        n += 1
+        if d and d.Parent then
+            if lighten(d) and d:IsA("BasePart") then
+                local s = d.Size
+                local big = s.X > 200 or s.Y > 200 or s.Z > 200
+                if (not big or Config.giantCull) and (not big or Config.giant) then
+                    Cull.list[#Cull.list+1] = d
+                    if big then Giant[d] = true end
+                end
+            end
+        end
+    end
+end)
+
+Conn[#Conn+1] = RunService.RenderStepped:Connect(step)
+Conn[#Conn+1] = LP.CharacterAdded:Connect(function()
+    task.delay(1, function() if Alive then rebuild() end end)
+end)
+
+--====================== INTERFACE ======================--
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local gui = mk("ScreenGui", {Name="PainelCarioca", ResetOnSpawn=false, IgnoreGuiInset=true, DisplayOrder=999}, CoreGui)
+local panel = mk("Frame", {Size=UDim2.fromOffset(250, 372), Position=UDim2.fromOffset(10, 55),
+    BackgroundColor3=Color3.fromRGB(16,16,18), BackgroundTransparency=0.03, BorderSizePixel=0}, gui)
+mk("UICorner", {CornerRadius=UDim.new(0,12)}, panel)
+mk("UIStroke", {Color=Color3.fromRGB(72,72,84), Thickness=1}, panel)
+
+local head = mk("Frame", {Size=UDim2.fromOffset(250, 40), BackgroundTransparency=1, Active=true}, panel)
+mk("TextLabel", {Size=UDim2.fromOffset(180, 40), Position=UDim2.fromOffset(10, 0), BackgroundTransparency=1,
+    Font=Enum.Font.GothamBold, TextSize=14, TextColor3=Color3.fromRGB(235,235,240),
+    TextXAlignment=Enum.TextXAlignment.Left, Text="PAINEL CARIOCA"}, head)
+fpsLbl = mk("TextLabel", {Size=UDim2.fromOffset(180, 14), Position=UDim2.fromOffset(10, 26),
+    BackgroundTransparency=1, Font=Enum.Font.Code, TextSize=11,
+    TextColor3=Color3.fromRGB(120,200,140), TextXAlignment=Enum.TextXAlignment.Left, Text="FPS: --"}, head)
+
+local mini = mk("TextButton", {Size=UDim2.fromOffset(34, 26), Position=UDim2.fromOffset(208, 7),
+    BackgroundColor3=Color3.fromRGB(45,45,52), BorderSizePixel=0, Font=Enum.Font.GothamBold,
+    TextSize=13, TextColor3=Color3.fromRGB(230,230,235), Text="–"}, panel)
+mk("UICorner", {CornerRadius=UDim.new(0,6)}, mini)
+
+local reopen = mk("TextButton", {Size=UDim2.fromOffset(44, 30), Position=UDim2.fromOffset(10, 55),
+    Visible=false, BackgroundColor3=Color3.fromRGB(24,110,70), BorderSizePixel=0,
+    Font=Enum.Font.GothamBold, TextSize=12, TextColor3=Color3.new(1,1,1), Text="OPT"}, gui)
+mk("UICorner", {CornerRadius=UDim.new(0,8)}, reopen)
+mini.MouseButton1Click:Connect(function()
+    panel.Visible = false
+    reopen.Position = UDim2.fromOffset(panel.AbsolutePosition.X, panel.AbsolutePosition.Y)
+    reopen.Visible = true
+end)
+reopen.MouseButton1Click:Connect(function()
+    panel.Visible = true
+    reopen.Visible = false
+end)
+
+local dragging, dragStart, startPos
+head.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = panel.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+Conn[#Conn+1] = UserInputService.InputChanged:Connect(function(input)
+    if not dragging then return end
+    if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+    local d = input.Position - dragStart
+    local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(800, 600)
+    local w = panel.AbsoluteSize.X
+    local x = math.clamp(startPos.X.Offset + d.X, -(w - 50), vp.X - 50)
+    local y = math.clamp(startPos.Y.Offset + d.Y, 0, vp.Y - 44)
+    panel.Position = UDim2.new(startPos.X.Scale, x, startPos.Y.Scale, y)
+end)
+
+local scroll = mk("ScrollingFrame", {Size=UDim2.fromOffset(234, 268), Position=UDim2.fromOffset(8, 44),
+    BackgroundTransparency=1, BorderSizePixel=0, ScrollBarThickness=3,
+    CanvasSize=UDim2.fromOffset(0, 0), AutomaticCanvasSize=Enum.AutomaticSize.Y}, panel)
+mk("UIListLayout", {Padding=UDim.new(0,4), SortOrder=Enum.SortOrder.LayoutOrder}, scroll)
+
+local function row(label, key)
+    local b = mk("TextButton", {Size=UDim2.new(1, 0, 0, 26), BackgroundColor3=Color3.fromRGB(52,52,60),
+        BorderSizePixel=0, Font=Enum.Font.Gotham, TextSize=12,
+        TextColor3=Color3.fromRGB(232,232,238), TextXAlignment=Enum.TextXAlignment.Left, Text="  "}, scroll)
+    mk("UICorner", {CornerRadius=UDim.new(0,6)}, b)
+    mk("UIPadding", {PaddingLeft=UDim.new(0,6)}, b)
+    local function paint()
+        b.Text = "  " .. label .. ": " .. (Config[key] and "ON" or "OFF")
+        b.BackgroundColor3 = Config[key] and Color3.fromRGB(28,105,64) or Color3.fromRGB(52,52,60)
+    end
+    b.MouseButton1Click:Connect(function()
+        Config[key] = not Config[key]
+        paint()
+        applyAll()
+    end)
+    paint()
+end
+
+row("Culling de distância", "cull")
+row("Sombras (CastShadow)", "shadows")
+row("Reflexos", "reflect")
+row("Materiais lisos", "material")
+row("Neon e vidro", "neon")
+row("Vidro (material)", "glass")
+row("Transparência", "clear")
+row("Malhas (LOD baixo)", "mesh")
+row("CSG / uniões", "csg")
+row("Peças gigantes", "giant")
+row("Culling de gigantes", "giantCull")
+row("Efeitos (feixes/fogo)", "effects")
+row("Partículas (rate 0)", "particles")
+row("Luzes dinâmicas", "lights")
+row("GUIs 3D (placas)", "gui3d")
+row("Highlights", "highlight")
+row("Pós-processamento + LOD", "post")
+row("Campo de visão 65", "fov")
+row("Texturas e decals", "textures")
+row("Ondas / reflexo da água", "water")
+row("Decoração do terreno", "decor")
+
+--====================== ALCANCE ======================--
+local distRow = mk("Frame", {Size=UDim2.new(1,0,0,26), BackgroundTransparency=1}, scroll)
+mk("UIListLayout", {FillDirection=Enum.FillDirection.Horizontal, Padding=UDim.new(0,3)}, distRow)
+local distLbl = mk("TextLabel", {Size=UDim2.fromOffset(76,26), BackgroundTransparency=1, Font=Enum.Font.Gotham,
+    TextSize=10, TextColor3=Color3.fromRGB(160,160,170), TextXAlignment=Enum.TextXAlignment.Left, Text="  Alcance"}, distRow)
+local radiusBtns = {}
+local function paintRadius()
+    for v, b in pairs(radiusBtns) do
+        b.BackgroundColor3 = (Config.radius == v) and Color3.fromRGB(28,105,64) or Color3.fromRGB(40,40,47)
+    end
+    distLbl.Text = "  Alcance: " .. Config.radius
+end
+for _, v in ipairs({150, 300, 450, 1000, 2500}) do
+    local b = mk("TextButton", {Size=UDim2.fromOffset(28,26), BackgroundColor3=Color3.fromRGB(40,40,47),
+        BorderSizePixel=0, Font=Enum.Font.Code, TextSize=10, TextColor3=Color3.fromRGB(220,220,230), Text=tostring(v)}, distRow)
+    mk("UICorner", {CornerRadius=UDim.new(0,5)}, b)
+    radiusBtns[v] = b
+    b.MouseButton1Click:Connect(function()
+        Config.radius = v
+        paintRadius()
+        rebuild()
+    end)
+end
+paintRadius()
+
+--====================== LIMITE DE FPS ======================--
+local capRow = mk("Frame", {Size=UDim2.new(1,0,0,26), BackgroundTransparency=1}, scroll)
+mk("UIListLayout", {FillDirection=Enum.FillDirection.Horizontal, Padding=UDim.new(0,2)}, capRow)
+local capLbl = mk("TextLabel", {Size=UDim2.fromOffset(44,26), BackgroundTransparency=1, Font=Enum.Font.Gotham,
+    TextSize=10, TextColor3=Color3.fromRGB(160,160,170), TextXAlignment=Enum.TextXAlignment.Left, Text="  FPS"}, capRow)
+local capBtns = {}
+local FPSOPTS = { {"OFF", 240}, {"60",60}, {"90",90}, {"100",100}, {"120",120}, {"144",144} }
+local function paintCap()
+    for _, pair in ipairs(FPSOPTS) do
+        local b = capBtns[pair[2]]
+        if b then
+            b.BackgroundColor3 = (Config.fps == pair[2]) and Color3.fromRGB(28,105,64) or Color3.fromRGB(40,40,47)
+        end
+    end
+    capLbl.Text = "  FPS: " .. (Config.fps >= 240 and "OFF" or tostring(Config.fps))
+end
+for _, pair in ipairs(FPSOPTS) do
+    local label, v = pair[1], pair[2]
+    local b = mk("TextButton", {Size=UDim2.fromOffset(28,26), BackgroundColor3=Color3.fromRGB(40,40,47),
+        BorderSizePixel=0, Font=Enum.Font.Code, TextSize=10, TextColor3=Color3.fromRGB(220,220,230), Text=label}, capRow)
+    mk("UICorner", {CornerRadius=UDim.new(0,5)}, b)
+    capBtns[v] = b
+    b.MouseButton1Click:Connect(function()
+        Config.fps = v
+        paintCap()
+        pcall(function() setfpscap(v) end)
+    end)
+end
+paintCap()
+
+local fRow = mk("Frame", {Size=UDim2.new(1,0,0,28), BackgroundTransparency=1}, panel)
+fRow.Position = UDim2.fromOffset(8, 318)
+mk("UIListLayout", {FillDirection=Enum.FillDirection.Horizontal, Padding=UDim.new(0,4)}, fRow)
+local resc = mk("TextButton", {Size=UDim2.fromOffset(74,26), BackgroundColor3=Color3.fromRGB(38,38,45),
+    BorderSizePixel=0, Font=Enum.Font.GothamMedium, TextSize=10,
+    TextColor3=Color3.fromRGB(225,225,232), Text="Re-escanear"}, fRow)
+mk("UICorner", {CornerRadius=UDim.new(0,6)}, resc)
+resc.MouseButton1Click:Connect(function() applyAll() end)
+
+local dst = mk("TextButton", {Size=UDim2.fromOffset(74,26), BackgroundColor3=Color3.fromRGB(38,58,95),
+    BorderSizePixel=0, Font=Enum.Font.GothamMedium, TextSize=10,
+    TextColor3=Color3.fromRGB(225,235,255), Text="Diagnóstico"}, fRow)
+mk("UICorner", {CornerRadius=UDim.new(0,6)}, dst)
+
+local rst = mk("TextButton", {Size=UDim2.fromOffset(74,26), BackgroundColor3=Color3.fromRGB(120,45,45),
+    BorderSizePixel=0, Font=Enum.Font.GothamMedium, TextSize=10,
+    TextColor3=Color3.fromRGB(255,235,235), Text="Restaurar"}, fRow)
+mk("UICorner", {CornerRadius=UDim.new(0,6)}, rst)
+rst.MouseButton1Click:Connect(function() restore() end)
+
+--====================== DIAGNÓSTICO ======================--
+local diag = mk("Frame", {Size=UDim2.fromOffset(250, 300), Position=UDim2.fromOffset(270, 55),
+    BackgroundColor3=Color3.fromRGB(13,13,15), BackgroundTransparency=0.03, BorderSizePixel=0, Visible=false}, gui)
+mk("UICorner", {CornerRadius=UDim.new(0,12)}, diag)
+mk("UIStroke", {Color=Color3.fromRGB(52,120,200), Thickness=1}, diag)
+mk("TextLabel", {Size=UDim2.fromOffset(200,32), Position=UDim2.fromOffset(10,4),
+    BackgroundTransparency=1, Font=Enum.Font.GothamBold, TextSize=13,
+    TextColor3=Color3.fromRGB(225,235,255), TextXAlignment=Enum.TextXAlignment.Left, Text="DIAGNÓSTICO"}, diag)
+local dClose = mk("TextButton", {Size=UDim2.fromOffset(26,26), Position=UDim2.fromOffset(214,5),
+    BackgroundColor3=Color3.fromRGB(120,45,45), BorderSizePixel=0, Font=Enum.Font.GothamBold,
+    TextSize=12, TextColor3=Color3.fromRGB(255,235,235), Text="X"}, diag)
+mk("UICorner", {CornerRadius=UDim.new(0,6)}, dClose)
+dClose.MouseButton1Click:Connect(function() diag.Visible = false end)
+dst.MouseButton1Click:Connect(function() diag.Visible = not diag.Visible end)
+
+local dList = mk("ScrollingFrame", {Size=UDim2.fromOffset(234, 250), Position=UDim2.fromOffset(8, 36),
+    BackgroundTransparency=1, BorderSizePixel=0, ScrollBarThickness=3,
+    CanvasSize=UDim2.fromOffset(0,0), AutomaticCanvasSize=Enum.AutomaticSize.Y}, diag)
+mk("UIListLayout", {Padding=UDim.new(0,3)}, dList)
+
+local dRows = {}
+local function dRow(key, label)
+    local f = mk("Frame", {Size=UDim2.new(1,0,0,20), BackgroundTransparency=1}, dList)
+    local bar = mk("Frame", {Size=UDim2.new(1,0,0,3), Position=UDim2.fromOffset(0,17),
+        BackgroundColor3=Color3.fromRGB(60,150,100), BorderSizePixel=0}, f)
+    local t = mk("TextLabel", {Size=UDim2.new(1,0,0,16), BackgroundTransparency=1, Font=Enum.Font.Code,
+        TextSize=10, TextColor3=Color3.fromRGB(200,215,225), TextXAlignment=Enum.TextXAlignment.Left,
+        Text=" " .. label .. ": 0"}, f)
+    dRows[key] = { t = t, bar = bar, label = label }
+end
+dRow("shadows", "Sombras")
+dRow("neon", "Neon")
+dRow("glass", "Vidro")
+dRow("particles", "Partículas")
+dRow("lights", "Luzes dinâmicas")
+dRow("mesh", "Malhas")
+dRow("csg", "CSG / uniões")
+dRow("giant", "Peças gigantes")
+dRow("decals", "Texturas e decals")
+dRow("clear", "Transparência")
+dRow("reflect", "Reflexo")
+dRow("sa", "SurfaceAppearance")
+dRow("gui3d", "GUIs 3D")
+dRow("hl", "Highlights")
+
+local dTotal = mk("TextLabel", {Size=UDim2.new(1,0,0,22), BackgroundTransparency=1, Font=Enum.Font.GothamBold,
+    TextSize=11, TextColor3=Color3.fromRGB(120,200,140), TextXAlignment=Enum.TextXAlignment.Left,
+    Text=" Total otimizado: 0"}, dList)
+
+local dHidden = mk("TextLabel", {Size=UDim2.new(1,0,0,22), BackgroundTransparency=1, Font=Enum.Font.Gotham,
+    TextSize=11, TextColor3=Color3.fromRGB(180,180,190), TextXAlignment=Enum.TextXAlignment.Left,
+    Text=" Ocultos por distância: 0"}, dList)
+
+local dPeak = 1
+local function paintDiag()
+    for key, r in pairs(dRows) do
+        local v = Stats[key] or 0
+        r.t.Text = string.format(" %s: %d", r.label, v)
+        r.bar.Size = UDim2.new(math.clamp(v / dPeak, 0, 1), 0, 0, 3)
+        r.bar.BackgroundColor3 = (v > 0) and Color3.fromRGB(200,90,90) or Color3.fromRGB(60,150,100)
+    end
+    dTotal.Text = " Total otimizado: " .. Stats.total
+    dHidden.Text = " Ocultos por distância: " .. Cull.hidden
+end
+Conn[#Conn+1] = RunService.Heartbeat:Connect(function()
+    if not diag.Visible then return end
+    dPeak = 1
+    for key in pairs(dRows) do
+        local v = Stats[key] or 0
+        if v > dPeak then dPeak = v end
+    end
+    paintDiag()
+end)
+
+--====================== AVISO DE EXECUÇÃO ======================--
+local function toast(msg)
+    local box = mk("Frame", {
+        Size = UDim2.fromOffset(292, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        AnchorPoint = Vector2.new(0.5, 1),
+        Position = UDim2.new(0.5, 0, 1, -96),
+        BackgroundColor3 = Color3.fromRGB(13, 13, 15),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+    }, gui)
+    mk("UICorner", {CornerRadius = UDim.new(0, 10)}, box)
+    local stroke = mk("UIStroke", {Color = Color3.fromRGB(45, 200, 115), Thickness = 1.5, Transparency = 1}, box)
+    mk("UIPadding", {PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12),
+        PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14)}, box)
+    local txt = mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextWrapped = true,
+        TextColor3 = Color3.fromRGB(236, 255, 242),
+        TextTransparency = 1,
+        Text = msg,
+    }, box)
+
+    local info = TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    TweenService:Create(box, info, {BackgroundTransparency = 0.05}):Play()
+    TweenService:Create(stroke, info, {Transparency = 0}):Play()
+    TweenService:Create(txt, info, {TextTransparency = 0}):Play()
+
+    task.delay(3.2, function()
+        local out = TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+        TweenService:Create(box, out, {BackgroundTransparency = 1}):Play()
+        TweenService:Create(stroke, out, {Transparency = 1}):Play()
+        TweenService:Create(txt, out, {TextTransparency = 1}):Play()
+        task.delay(0.5, function() if box then box:Destroy() end end)
+    end)
+end
+
+local frames, acc = 0, 0
+Conn[#Conn+1] = RunService.RenderStepped:Connect(function(dt)
+    if Scanning then return end
+    frames += 1; acc += dt
+    if acc >= 0.5 then
+        fpsLbl.Text = string.format("FPS: %d | ocultos: %d", math.floor(frames/acc + 0.5), Cull.hidden)
+        frames, acc = 0, 0
+    end
+end)
+
+local function destroy()
+    Alive = false
+    for _, c in ipairs(Conn) do pcall(function() c:Disconnect() end) end
+    restore()
+    pcall(function() gui:Destroy() end)
+    getgenv()._RO = nil
+end
+getgenv()._RO = { destroy = destroy }
+
+applyAll()
+print("[Painel Carioca] OTIMIZAÇÃO DO CARIOCA EXECUTADA COM SUCESSO, JOGUE E DESTRUA.")
+task.delay(0.35, function()
+    if Alive then toast("OTIMIZAÇÃO DO CARIOCA EXECUTADA COM SUCESSO, JOGUE E DESTRUA.") end
+end)
